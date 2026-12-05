@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-06
+
+### Security
+
+- `snip import` only takes images from the export's own `<name>.images/` folder. Records that point anywhere else (absolute paths, `..`, symlinks, hard links, special files) are skipped and listed on stderr, so an import file can no longer pull unrelated local files into your library.
+- Snip checks each image's file header before saving, importing, previewing, or pasting it, and takes its type from the file rather than from the label it came with. Files that aren't PNG, JPEG, GIF, WebP, BMP, or TIFF, or are over 64 MiB, are refused.
+- Saved images are private copies inside Snip's data folder, never hard links to the original file. Saved items whose file is outside that folder show as missing and can't be pasted.
+
+### Changed
+
+- `snip export --output backup.json` copies images into `backup.json.images/`, so a backup can be moved and restored on another machine. Re-exporting keeps the image files earlier backups use.
+- JSON export to stdout is text-only. `--format json` refuses an output name ending in `.md`.
+- Exports from Snip 1.1 and earlier restore text only; re-export from the original library to include images.
+- A Markdown directory import skips symlinked and special files.
+
 ## [1.1.0] - 2026-11-22
 
 ### Added
