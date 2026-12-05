@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from contextlib import ExitStack, closing, nullcontext
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import errno
 import hashlib
 import io
@@ -13,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shlex
 import shutil
 import sqlite3
@@ -49,6 +51,7 @@ TEXT_MIME = "text/plain;charset=utf-8"
 IMAGE_MISSING = "Image file missing"
 IMAGE_TOO_LARGE = "Image exceeds the 64 MiB size limit"
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
+IMAGE_CHUNK_BYTES = 1024 * 1024
 IMAGE_HASH = re.compile(r"[a-f0-9]{64}")
 ITEM_FIELDS = (
     "id, category_id AS categoryId, kind, title, body, path, mime, content_hash AS contentHash, "
@@ -436,30 +439,50 @@ def saved_image_path(path: str) -> Path | None:
 class ManagedImage(NamedTuple):
     path: Path
     mime: str
+    suffix: str
     header: bytes
     size: int
 
 
-def managed_image(path: str) -> ManagedImage | None:
+def open_managed_image(path: str, opened: ExitStack) -> tuple[ManagedImage, BinaryIO] | None:
     candidate = saved_image_path(path)
     if candidate is None:
         return None
     try:
         if not stat.S_ISREG(candidate.lstat().st_mode):
             return None
-        with open(os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as image:
-            info = os.fstat(image.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                return None
-            header = image.read(24)
+        fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        image = opened.enter_context(open(fd, "rb"))
+        info = os.fstat(image.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        header = image.read(24)
     except OSError:
         return None
     kind = sniff_image(header)
-    return ManagedImage(candidate, kind[0], header, info.st_size) if kind else None
+    return (ManagedImage(candidate, *kind, header, info.st_size), image) if kind else None
+
+
+def managed_image(path: str) -> ManagedImage | None:
+    with ExitStack() as opened:
+        result = open_managed_image(path, opened)
+        return result[0] if result else None
 
 
 class ImageRejected(ValueError):
     """The source cannot be saved as an image."""
+
+
+def image_chunks(source: BinaryIO, header: bytes) -> Iterator[bytes]:
+    size = len(header)
+    if size > MAX_IMAGE_BYTES:
+        raise ImageRejected(IMAGE_TOO_LARGE)
+    yield header
+    while chunk := source.read(min(IMAGE_CHUNK_BYTES, MAX_IMAGE_BYTES - size + 1)):
+        size += len(chunk)
+        if size > MAX_IMAGE_BYTES:
+            raise ImageRejected(IMAGE_TOO_LARGE)
+        yield chunk
 
 
 def store_image(source: Path | BinaryIO, digest: str, *, pending: ExitStack | None = None) -> tuple[str, str]:
@@ -476,9 +499,6 @@ def store_image(source: Path | BinaryIO, digest: str, *, pending: ExitStack | No
     if kind is None:
         raise ImageRejected("Not a supported image")
     mime, suffix = kind
-    size = len(header)
-    if size > MAX_IMAGE_BYTES:
-        raise ImageRejected(IMAGE_TOO_LARGE)
     if not IMAGE_HASH.fullmatch(digest):
         raise ValueError("Invalid saved image hash")
     directory = DATA_DIR.resolve() / "images"
@@ -491,11 +511,7 @@ def store_image(source: Path | BinaryIO, digest: str, *, pending: ExitStack | No
     try:
         with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temporary:
             copy = Path(temporary.name)
-            temporary.write(header)
-            while chunk := source.read(min(1024 * 1024, MAX_IMAGE_BYTES - size + 1)):
-                size += len(chunk)
-                if size > MAX_IMAGE_BYTES:
-                    raise ImageRejected(IMAGE_TOO_LARGE)
+            for chunk in image_chunks(source, header):
                 temporary.write(chunk)
         existed = pending is not None and os.path.lexists(target)
         copy.replace(target)
@@ -650,22 +666,134 @@ def markdown_record(item: dict[str, object]) -> str:
     return f"## {title}\n{body}\n\n"
 
 
+def image_sidecar(path: Path) -> Path:
+    return path.with_name(path.name + ".images")
+
+
+@contextmanager
+def export_temp_file(directory_fd: int) -> Iterator[tuple[BinaryIO, str]]:
+    while True:
+        name = f".snip-{secrets.token_hex(8)}.tmp"
+        try:
+            file = open(name, "x+b", opener=lambda name, flags: os.open(name, flags, 0o600, dir_fd=directory_fd))
+            break
+        except FileExistsError:
+            continue
+    try:
+        with file:
+            yield file, name
+    finally:
+        try:
+            os.unlink(name, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+
+
+def open_export_sidecar(name: str, directory_fd: int, opened: ExitStack) -> int | None:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        if error.errno in (errno.ENOTDIR, errno.ELOOP):
+            raise ValueError(f"Export's images folder must be a directory, not a symlink or file: {name}") from None
+        raise
+    opened.callback(os.close, fd)
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            if entry.is_symlink():
+                raise ValueError(f"Export's images folder contains a symlink: {entry.name}")
+    return fd
+
+
+def same_export_attachment(name: str, sidecar_fd: int, staged: BinaryIO) -> bool:
+    try:
+        info = os.stat(name, dir_fd=sidecar_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"Export attachment must be a regular file with one link: {name}")
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    with open(name, "rb", opener=lambda name, mode: os.open(name, mode | flags, dir_fd=sidecar_fd)) as old:
+        info = os.fstat(old.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"Export attachment must be a regular file with one link: {name}")
+        if info.st_size == staged.tell():
+            staged.seek(0)
+            while chunk := staged.read(IMAGE_CHUNK_BYTES):
+                if old.read(len(chunk)) != chunk:
+                    break
+            else:
+                if not old.read(1):
+                    return True
+    # Changing this file could invalidate a previously exported JSON backup.
+    raise ValueError(f"Existing export attachment does not match its name: {name}")
+
+
+def write_json_backup(
+    categories: list[dict[str, object]], items: list[dict[str, object]], target: Path | None, skip_images: bool,
+) -> None:
+    kept = []
+    data = {"format": "snip", "version": 1, "categories": categories, "items": kept}
+    if target is None:
+        kept.extend(item for item in items if item["kind"] == "text")
+        output(data)
+    else:
+        with ExitStack() as opened:
+            directory_fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+            opened.callback(os.close, directory_fd)
+            sidecar = image_sidecar(target).name
+            sidecar_fd = open_export_sidecar(sidecar, directory_fd, opened)
+            for item in items:
+                if item["kind"] == "text":
+                    kept.append(item)
+                    continue
+                if skip_images:
+                    continue
+                with ExitStack() as source_opened:
+                    result = open_managed_image(item["path"], source_opened)
+                    if result is None:
+                        continue
+                    image, source = result
+                    if image.size > MAX_IMAGE_BYTES:
+                        continue
+                    # Stage next to the JSON until there's an attachment to publish.
+                    staging_fd = directory_fd if sidecar_fd is None else sidecar_fd
+                    with export_temp_file(staging_fd) as (staged, temp_name):
+                        digest = hashlib.sha256()
+                        try:
+                            for chunk in image_chunks(source, image.header):
+                                digest.update(chunk)
+                                staged.write(chunk)
+                        except ImageRejected:
+                            continue
+                        name = digest.hexdigest() + image.suffix
+                        if sidecar_fd is None:
+                            os.mkdir(sidecar, dir_fd=directory_fd)
+                            sidecar_fd = open_export_sidecar(sidecar, directory_fd, opened)
+                            if sidecar_fd is None:
+                                raise ValueError(f"Export's images folder disappeared: {sidecar}")
+                        if not same_export_attachment(name, sidecar_fd, staged):
+                            staged.close()
+                            os.replace(temp_name, name, src_dir_fd=staging_fd, dst_dir_fd=sidecar_fd)
+                    kept.append({**item, "path": name, "mime": image.mime})
+            with export_temp_file(directory_fd) as (staged, temp_name):
+                staged.write((json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+                staged.close()
+                os.replace(temp_name, target.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    skipped = len(items) - len(kept)
+    if skipped:
+        hint = "; use --output to include images" if target is None and not skip_images else ""
+        print(f"Skipped {skipped} image item(s){hint}", file=sys.stderr)
+
+
 def export_library(connection: sqlite3.Connection, args: argparse.Namespace) -> None:
     with connection:
         connection.execute("BEGIN")
         categories = library_categories(connection)
         items = library_items(connection)
     if args.format == "json":
-        if args.skip_images:
-            text = [item for item in items if item["kind"] == "text"]
-            if len(text) != len(items):
-                print(f"Skipped {len(items) - len(text)} image item(s)", file=sys.stderr)
-            items = text
-        data = {"format": "snip", "version": 1, "categories": categories, "items": items}
-        if args.output is None:
-            output(data)
-        else:
-            args.output.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        write_json_backup(categories, items, args.output, args.skip_images)
         return
 
     groups = {category["id"]: [] for category in categories}
@@ -860,7 +988,7 @@ def read_import(path: Path):
             if category_id is not None and (type(category_id) is not int or category_id not in categories):
                 raise ValueError("Item refers to an unknown category in Snip export")
             items.append((categories.get(category_id), item))
-        return list(categories.values()), items, path.with_name(path.name + ".images")
+        return list(categories.values()), items, image_sidecar(path)
 
     files = sorted(path.glob("*.md")) if in_directory else [path]
     categories = []
@@ -1192,11 +1320,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     export = subparsers.add_parser(
         "export", help="export the library as JSON or Markdown",
-        description="Export Snip as JSON or Markdown. JSON images are referenced by path, not embedded.",
-        epilog="Use JSON to preserve metadata. Markdown is text-only and stores only titles, bodies, and categories.",
+        description=("Export Snip as JSON or Markdown. Standard output and Markdown are text-only. "
+                     "To include images, use --output backup.json and keep backup.json.images/ next to it. "
+                     "Old files in that folder are kept when you export again."),
+        epilog=("Restore into a fresh library: import skips existing items with the same content, "
+                "even if their image file is missing. Exports from 1.1 and earlier restore text only; "
+                "re-export from the original library to include images."),
     )
     export.add_argument("--format", choices=("json", "markdown"), default="json", help="output format (default: json)")
-    export.add_argument("--output", type=Path, metavar="PATH", help="JSON file (default: stdout) or Markdown directory")
+    export.add_argument("--output", type=Path, metavar="PATH", help="JSON file (no .md suffix) or Markdown directory")
     export.add_argument("--skip-images", action="store_true", help="omit images from JSON exports")
 
     import_parser = subparsers.add_parser(
@@ -1232,8 +1364,11 @@ def main() -> int:
             return 0
         if args.command == "doctor":
             return doctor()
-        if args.command == "export" and args.format == "markdown" and args.output is None:
-            raise ValueError("Markdown export requires --output DIR")
+        if args.command == "export":
+            if args.format == "markdown" and args.output is None:
+                raise ValueError("Markdown export requires --output DIR")
+            if args.format == "json" and args.output is not None and args.output.name.lower().endswith(".md"):
+                raise ValueError("JSON export cannot use a .md filename; import would read it as Markdown")
         with closing(connect()) as connection:
             if args.command == "snapshot":
                 output(snapshot(connection))

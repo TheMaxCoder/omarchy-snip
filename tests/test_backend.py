@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -478,10 +479,11 @@ exit 1''')
 
         source.write_bytes(GIF)
         self.assertEqual(self.snip("pin-inbox", "--ref", ref)["id"], item_id)
-        (item,) = self.snip("export")["items"]
-        self.assertEqual(item["mime"], "image/gif")
-        self.assertEqual(Path(item["path"]), directory / f"{ref}.gif")
-        self.assertEqual(Path(item["path"]).read_bytes(), GIF)
+        with closing(sqlite3.connect(Path(self.env["SNIP_DATA_DIR"]) / "snip.db")) as db:
+            path, mime = db.execute("SELECT path, mime FROM items WHERE id = ?", (item_id,)).fetchone()
+        self.assertEqual(mime, "image/gif")
+        self.assertEqual(Path(path), directory / f"{ref}.gif")
+        self.assertEqual(Path(path).read_bytes(), GIF)
 
     def test_legacy_managed_hard_link_uses_sniffed_mime(self):
         self.paste_stub()
@@ -908,23 +910,12 @@ exit 1''')
         with closing(sqlite3.connect(Path(self.env["SNIP_DATA_DIR"]) / "snip.db")) as db, db:
             db.execute("UPDATE items SET updated_at = '2026-01-01 00:00:00' WHERE pinned = 1")
         self.write_image()
-        image = self.snip("save-inbox-new", "--ref", self.ref(), "Screenshots")
-        exported = self.snip("export", "--format", "json")
-        self.assertEqual((exported["format"], exported["version"]), ("snip", 1))
-        image_record = next(item for item in exported["items"] if item["id"] == image["id"])
-        self.assertTrue(Path(image_record["path"]).is_absolute())
-        self.assertEqual(Path(image_record["path"]).read_bytes(), PNG)
-        self.assertEqual(Path(image_record["path"]).stat().st_nlink, 1)
-        self.assertEqual((image_record["mime"], image_record["body"]), ("image/png", ""))
-        skip = self.run_snip("export", "--skip-images")
-        self.assertEqual(skip.returncode, 0, skip.stderr)
-        self.assertIn("Skipped 1 image", skip.stderr)
-        self.assertEqual([item["kind"] for item in json.loads(skip.stdout)["items"]], ["text"] * 3)
-
-        output = self.root / "backup.json"
-        result = self.run_snip("export", "--output", output)
-        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
-        self.assertEqual(json.loads(output.read_text()), exported)
+        digest = self.ref()
+        image = self.snip("save-inbox-new", "--ref", digest, "Screenshots")
+        saved = next(item for item in self.snip("snapshot")["items"] if item["id"] == image["id"])
+        exported = self.snip("export", "--skip-images")
+        legacy_image = self.image_record(saved["path"], contentHash=digest, categoryId=image["categoryId"])
+        output, _ = self.write_bundle(*exported["items"], legacy_image, categories=exported["categories"])
         existing = self.run_snip("import", output)
         self.assertEqual(existing.returncode, 0, existing.stderr)
         self.assertEqual(json.loads(existing.stdout), {"imported": 0, "skipped": 4})
@@ -937,7 +928,7 @@ exit 1''')
         self.assertEqual(result.stderr.splitlines(), ["Skipped 1 image item(s): 1 outside the export's images folder"])
         restored = self.snip("export")
         self.assertEqual([tab["name"] for tab in restored["categories"]], ["Examples", "Empty", "Screenshots"])
-        expected = json.loads(skip.stdout)["items"]
+        expected = exported["items"]
         for item in restored["items"] + expected:
             item.pop("id")
         self.assertEqual(restored["items"], expected)
@@ -962,9 +953,10 @@ exit 1''')
         text, image = self.snip("snapshot")["items"]
         self.assertEqual((text["body"], image["categoryName"]), ("Saved text", "Shots"))
         self.assertFalse(image["imageMissing"])
-        (saved,) = [item for item in self.snip("export")["items"] if item["kind"] == "image"]
-        self.assertEqual((saved["contentHash"], saved["mime"]), (digest, "image/png"))
-        owned = Path(saved["path"])
+        with closing(sqlite3.connect(Path(self.env["SNIP_DATA_DIR"]) / "snip.db")) as db:
+            row = db.execute("SELECT content_hash, mime, path FROM items WHERE kind = 'image'").fetchone()
+        self.assertEqual(row[:2], (digest, "image/png"))
+        owned = Path(row[2])
         self.assertEqual(owned, Path(self.env["SNIP_DATA_DIR"]) / "images" / f"{digest}.png")
         source.write_bytes(OTHER_PNG)
         self.assertEqual(owned.read_bytes(), PNG)
@@ -1126,6 +1118,236 @@ exit 1''')
                 self.assertEqual(db.execute("SELECT id FROM items").fetchone()[0], saved)
                 self.assertEqual(backend["snapshot"](db)["items"], [old_item])
                 self.assertEqual(backend["library_categories"](db), [])
+
+    def test_json_round_trip_restores_moved_backup_without_original_library(self):
+        first = self.add_text("Café\nbody\r\n\n", "Notes", pinned=True)
+        second = self.add_text("Second note", "Notes", pinned=True)
+        self.snip("swap-order", first["id"], second["id"])
+        self.snip("used", first["id"])
+        self.add_text("Another note", "Notes")
+        self.snip("create-category", "Empty")
+        source = self.write_image()
+        ref = self.ref()
+        self.snip("save-inbox-new", "--ref", ref, "Shots")
+        original_order = self.tab_orders()
+        old_library = Path(self.env["SNIP_DATA_DIR"])
+        original = self.root / "original"
+        original.mkdir()
+        backup = original / "backup.json"
+        result = self.run_snip("export", "--output", backup)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        exported = json.loads(backup.read_text())
+        self.assertEqual((exported["format"], exported["version"]), ("snip", 1))
+        (attachment,) = [item for item in exported["items"] if item["kind"] == "image"]
+        name = hashlib.sha256(PNG).hexdigest() + ".png"
+        self.assertEqual((attachment["path"], attachment["mime"], attachment["contentHash"]), (name, "image/png", ref))
+        sidecar = original / "backup.json.images"
+        self.assertEqual(list(sidecar.iterdir()), [sidecar / name])
+        self.assertEqual((sidecar / name).read_bytes(), PNG)
+
+        moved = original.rename(self.root / "moved")
+        source.unlink()
+        shutil.rmtree(old_library)
+        self.env["SNIP_DATA_DIR"] = str(self.root / "restored")
+        result = self.run_snip("import", moved / backup.name)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(json.loads(result.stdout), {"imported": 4, "skipped": 0})
+        restored = self.snip("snapshot")
+        self.assertEqual(self.tab_orders(restored), original_order)
+        (image,) = [item for item in restored["items"] if item["kind"] == "image"]
+        self.assertFalse(image["imageMissing"])
+        self.assertEqual(Path(image["path"]).read_bytes(), PNG)
+        copy = self.root / "restored.json"
+        result = self.run_snip("export", "--output", copy)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        restored_export = json.loads(copy.read_text())
+        for data in (exported, restored_export):
+            names = {cat["id"]: cat["name"] for cat in data["categories"]}
+            data["categories"] = list(names.values())
+            for item in data["items"]:
+                item.pop("id")
+                item["categoryId"] = names.get(item["categoryId"])
+        self.assertEqual(restored_export, exported)
+
+    def test_json_export_text_only_modes_do_not_create_sidecars(self):
+        self.add_text("A note", "Notes")
+        expected = self.snip("export")
+        backup = self.root / "text.json"
+        sidecar = self.root / "text.json.images"
+        text_only = self.run_snip("export", "--output", backup)
+        self.assertEqual((text_only.returncode, text_only.stderr), (0, ""))
+        self.assertEqual(json.loads(backup.read_text()), expected)
+        self.assertFalse(sidecar.exists())
+        self.write_image()
+        self.snip("pin-inbox", "--ref", self.ref())
+        stdout = self.run_snip("export")
+        self.assertEqual(stdout.returncode, 0, stdout.stderr)
+        self.assertEqual(stdout.stderr.splitlines(), ["Skipped 1 image item(s); use --output to include images"])
+        self.assertEqual(json.loads(stdout.stdout), expected)
+        skip = self.run_snip("export", "--output", backup, "--skip-images")
+        self.assertEqual(skip.returncode, 0, skip.stderr)
+        self.assertEqual(skip.stderr.splitlines(), ["Skipped 1 image item(s)"])
+        self.assertEqual(json.loads(backup.read_text()), expected)
+        self.assertFalse(sidecar.exists())
+
+    def test_json_export_skips_unmanaged_missing_and_unsupported_images(self):
+        source = self.write_image()
+        saved = self.snip("pin-inbox", "--ref", self.ref())["id"]
+        (item,) = self.snip("snapshot")["items"]
+        owned = Path(item["path"])
+        legacy = owned.rename(owned.with_suffix(".jpg"))
+        missing = owned.parent / "missing.png"
+        linked = owned.parent / "link.png"
+        bad = owned.parent / "bad.png"
+        huge = owned.parent / "huge.png"
+        linked.symlink_to(source)
+        bad.write_text("not an image")
+        with huge.open("wb") as file:
+            file.write(PNG)
+            file.truncate(64 * 1024 * 1024 + 1)
+        with closing(sqlite3.connect(Path(self.env["SNIP_DATA_DIR"]) / "snip.db")) as db, db:
+            db.execute("UPDATE items SET path = ?, mime = 'image/jpeg' WHERE id = ?", (str(legacy), saved))
+            for index, path in enumerate((source, missing, linked, bad, huge)):
+                db.execute("INSERT INTO items(kind, title, path, mime, content_hash, position) "
+                           "VALUES ('image', 'Skipped', ?, 'image/png', ?, ?)", (str(path), str(index), index))
+        backup = self.root / "backup.json"
+        result = self.run_snip("export", "--output", backup)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.splitlines(), ["Skipped 5 image item(s)"])
+        (image,) = json.loads(backup.read_text())["items"]
+        self.assertEqual((image["id"], image["mime"], image["path"]),
+                         (saved, "image/png", hashlib.sha256(PNG).hexdigest() + ".png"))
+        sidecar = self.root / "backup.json.images"
+        self.assertEqual(list(sidecar.iterdir()), [sidecar / image["path"]])
+        self.assertEqual((sidecar / image["path"]).read_bytes(), PNG)
+        legacy.unlink()
+        all_skipped = self.root / "all-skipped.json"
+        result = self.run_snip("export", "--output", all_skipped)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.splitlines(), ["Skipped 6 image item(s)"])
+        self.assertEqual(json.loads(all_skipped.read_text())["items"], [])
+        self.assertFalse((self.root / "all-skipped.json.images").exists())
+
+    def test_json_export_reuses_same_bytes_and_leaves_old_attachments(self):
+        self.write_image()
+        ref = self.ref()
+        self.snip("pin-inbox", "--ref", ref)
+        self.write_image(filename="duplicate-bytes.png")
+        duplicate = self.snip("pin-inbox", "--ref", self.ref())["id"]
+        backup = self.root / "backup.json"
+        sidecar = self.root / "backup.json.images"
+        sidecar.mkdir()
+        name = hashlib.sha256(PNG).hexdigest() + ".png"
+        attachment = sidecar / name
+        attachment.write_bytes(PNG)
+        original = attachment.stat()
+        result = self.run_snip("export", "--output", backup)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual([item["path"] for item in json.loads(backup.read_text())["items"]], [name, name])
+        self.assertEqual(list(sidecar.iterdir()), [attachment])
+        self.snip("delete", duplicate)
+        self.write_image(OTHER_PNG)
+        self.snip("pin-inbox", "--ref", ref)
+        with backup.open("rb") as previous:
+            old_json = backup.read_bytes()
+            result = self.run_snip("export", "--output", backup)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertEqual(previous.read(), old_json)
+        updated = hashlib.sha256(OTHER_PNG).hexdigest() + ".png"
+        self.assertEqual([item["path"] for item in json.loads(backup.read_text())["items"]], [updated])
+        self.assertEqual({file.name for file in sidecar.iterdir()}, {name, updated})
+        self.assertEqual((sidecar / updated).read_bytes(), OTHER_PNG)
+        self.assertEqual(attachment.read_bytes(), PNG)
+        self.assertEqual((attachment.stat().st_ino, attachment.stat().st_mtime_ns), (original.st_ino, original.st_mtime_ns))
+
+    def test_json_export_refuses_unsafe_sidecar_without_writing(self):
+        self.write_image()
+        self.snip("pin-inbox", "--ref", self.ref())
+        backup = self.root / "backup.json"
+        backup.write_bytes(b"original JSON")
+        sidecar = self.root / "backup.json.images"
+        other = self.root / "elsewhere"
+        other.mkdir()
+        for case in ("symlink", "file"):
+            with self.subTest(case=case):
+                if case == "symlink":
+                    sidecar.symlink_to(other, target_is_directory=True)
+                else:
+                    sidecar.write_bytes(b"not a directory")
+                error = self.snip("export", "--output", backup, success=False)
+                self.assertIn("Export's images folder must be a directory, not a symlink or file", error)
+                self.assertEqual(backup.read_bytes(), b"original JSON")
+                self.assertEqual(list(other.iterdir()), [])
+                sidecar.unlink()
+
+        sidecar.mkdir()
+        target = other / "target.png"
+        target.write_bytes(OTHER_PNG)
+        attachment = sidecar / (hashlib.sha256(PNG).hexdigest() + ".png")
+        attachment.symlink_to(target)
+        error = self.snip("export", "--output", backup, success=False)
+        self.assertIn("Export's images folder contains a symlink", error)
+        self.assertTrue(attachment.is_symlink())
+        self.assertEqual(target.read_bytes(), OTHER_PNG)
+        attachment.unlink()
+        attachment.write_bytes(OTHER_PNG)
+        error = self.snip("export", "--output", backup, success=False)
+        self.assertIn("Existing export attachment does not match its name", error)
+        self.assertEqual(attachment.read_bytes(), OTHER_PNG)
+        self.assertEqual(backup.read_bytes(), b"original JSON")
+        self.assertEqual(list(sidecar.iterdir()), [attachment])
+
+    def test_json_export_replaces_output_symlink_without_following_it(self):
+        self.add_text("A note")
+        other = self.root / "elsewhere.json"
+        other.write_bytes(b"untouched")
+        backup = self.root / "backup.json"
+        backup.symlink_to(other)
+        result = self.run_snip("export", "--output", backup)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertFalse(backup.is_symlink())
+        self.assertEqual(json.loads(backup.read_text())["items"][0]["body"], "A note")
+        self.assertEqual(other.read_bytes(), b"untouched")
+
+    def test_json_export_publishes_json_last_and_leaves_previous_file_on_failure(self):
+        self.write_image()
+        self.snip("pin-inbox", "--ref", self.ref())
+        backup = self.root / "backup.json"
+        previous = b'{"format":"snip","version":1,"categories":[],"items":[]}\n'
+        backup.write_bytes(previous)
+        sidecar = self.root / "backup.json.images"
+        attachment = sidecar / (hashlib.sha256(PNG).hexdigest() + ".png")
+        with patch.dict(os.environ, self.env):
+            backend = runpy.run_path(str(SNIP))
+        replace = os.replace
+
+        def fail_json_rename(source, target, **kwargs):
+            if target == backup.name:
+                self.assertEqual(backup.read_bytes(), previous)
+                self.assertEqual(attachment.read_bytes(), PNG)
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return replace(source, target, **kwargs)
+
+        with closing(backend["connect"]()) as db, patch("os.replace", side_effect=fail_json_rename):
+            with self.assertRaises(OSError) as error:
+                backend["write_json_backup"]([], backend["library_items"](db), backup, False)
+        self.assertEqual(error.exception.errno, errno.ENOSPC)
+        self.assertEqual(backup.read_bytes(), previous)
+        self.assertEqual(list(sidecar.iterdir()), [attachment])
+        self.assertEqual(list(self.root.glob(".snip-*.tmp")), [])
+
+    def test_json_export_refuses_markdown_filename_and_help_explains_backups(self):
+        for name in ("backup.md", "backup.MD", ".md"):
+            with self.subTest(name=name):
+                target = self.root / name
+                error = self.snip("export", "--format", "json", "--output", target, success=False)
+                self.assertIn("JSON export cannot use a .md filename", error)
+                self.assertFalse(target.exists())
+        help_text = " ".join(self.run_snip("export", "--help").stdout.split())
+        for phrase in ("Standard output and Markdown are text-only", "backup.json.images/", "Old files in that folder are kept",
+                       "Restore into a fresh library", "even if their image file is missing", "1.1 and earlier restore text only",
+                       "re-export from the original library"):
+            self.assertIn(phrase, help_text)
 
     def test_json_preserves_swapped_order_and_prepends_only_new_items(self):
         first = self.add_text("A", "Work", pinned=True)

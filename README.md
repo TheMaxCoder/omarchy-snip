@@ -82,7 +82,11 @@ snip import snip-backup.json                   # or a .md file or directory
 o.bind("SUPER + CTRL + SHIFT + V", "Save selection to Snip", "snip add --primary --notify")
 ```
 
-JSON exports go to stdout by default and reference images by path; they don't embed them. Use `--skip-images` to omit image entries or back up the image files separately. Markdown is text-only, one file per tab plus `Pinned.md` for uncategorized items. Imports skip duplicate content. Run `snip --help` for commands or `snip doctor` to check your setup.
+`snip export --output snip-backup.json` saves text and metadata in the JSON and copies images into `snip-backup.json.images/`. Keep the file and folder together when moving or restoring the backup. Exporting again keeps old image files in that folder so earlier backups can still use them. Output to stdout is text-only; use `--skip-images` to make a text-only JSON file, too. Markdown is text-only, one file per tab plus `Pinned.md` for uncategorized items.
+
+Restore into a fresh library. Import skips existing items with the same content, even if their image file is missing. Exports from Snip 1.1 and earlier restore text only; to include images, re-export from the original library with `--output`.
+
+Run `snip --help` for commands or `snip doctor` to check your setup.
 
 ## Data and privacy
 
