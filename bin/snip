@@ -49,7 +49,7 @@ TEXT_MIME = "text/plain;charset=utf-8"
 IMAGE_MISSING = "Image file missing"
 IMAGE_TOO_LARGE = "Image exceeds the 64 MiB size limit"
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
-IMAGE_HASH = re.compile(r"[a-fA-F0-9]{64}")
+IMAGE_HASH = re.compile(r"[a-f0-9]{64}")
 ITEM_FIELDS = (
     "id, category_id AS categoryId, kind, title, body, path, mime, content_hash AS contentHash, "
     "pinned, created_at AS createdAt, updated_at AS updatedAt, last_used_at AS lastUsedAt"

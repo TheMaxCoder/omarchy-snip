@@ -944,7 +944,7 @@ exit 1''')
         self.assertFalse((Path(self.env["SNIP_DATA_DIR"]) / "images").exists())
 
     def test_sidecar_import_copies_managed_image_and_mixes_text_and_rejections(self):
-        digest = "AB" * 32
+        digest = "ab" * 32
         bundle, sidecar = self.write_bundle(
             {"title": "A note", "body": "Saved text"},
             self.image_record("photo.jpg", contentHash=digest, mime="image/jpeg", categoryId=7),
@@ -974,6 +974,23 @@ exit 1''')
         self.assertEqual(json.loads(result.stdout), {"imported": 0, "skipped": 3})
         self.assertEqual(result.stderr.splitlines(), ["Skipped 1 image item(s): 1 not a supported image"])
         self.assertEqual(list(owned.parent.iterdir()), [owned])
+
+    def test_sidecar_import_rejects_uppercase_hash_of_saved_image(self):
+        self.write_image()
+        digest = self.ref()
+        self.snip("pin-inbox", "--ref", digest)
+        before = self.snip("snapshot")["items"]
+        bundle, sidecar = self.write_bundle(self.image_record("good.png", contentHash=digest.upper()))
+        sidecar.mkdir()
+        (sidecar / "good.png").write_bytes(PNG)
+        result = self.run_snip("import", bundle)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"imported": 0, "skipped": 1})
+        self.assertEqual(result.stderr.splitlines(), ["Skipped 1 image item(s): 1 invalid image content hash"])
+        self.assertEqual(self.snip("snapshot")["items"], before)
+        owned = Path(before[0]["path"])
+        self.assertEqual(list(owned.parent.iterdir()), [owned])
+        self.assertEqual(owned.read_bytes(), PNG)
 
     def test_sidecar_import_skips_invalid_paths_and_hashes(self):
         outside = self.root / "outside.png"
