@@ -1,6 +1,7 @@
 from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stderr
+import errno
 import hashlib
 import io
 import json
@@ -55,7 +56,7 @@ class BackendTests(unittest.TestCase):
     def run_snip(self, *args, stdin=None):
         return subprocess.run(
             [SNIP, *map(str, args)], cwd=self.root, env=self.env, capture_output=True,
-            encoding="utf-8", input=stdin,
+            encoding="utf-8", input=stdin, timeout=10,
         )
 
     def snip(self, *args, success=True, stdin=None):
@@ -77,6 +78,15 @@ class BackendTests(unittest.TestCase):
         source.write_bytes(data)
         self.history.write_text(json.dumps([{"type": "image", "path": str(source), "mime": mime}]))
         return source
+
+    def write_bundle(self, *items, categories=()):
+        bundle = self.root / "bundle.json"
+        bundle.write_text(json.dumps({"format": "snip", "version": 1, "categories": list(categories), "items": items}))
+        return bundle, bundle.with_name(bundle.name + ".images")
+
+    def image_record(self, path, **fields):
+        return {"kind": "image", "title": "Attachment", "path": path,
+                "contentHash": hashlib.sha256(repr(path).encode()).hexdigest(), **fields}
 
     def write_config(self, value):
         self.config.write_text(json.dumps(value))
@@ -889,7 +899,7 @@ exit 1''')
         self.assertEqual(item["title"], "Example")
         self.assertEqual(notice.read_text().splitlines(), ["-a", "Snip", "Snip saved a snippet", "Example"])
 
-    def test_json_round_trip_preserves_text_and_references_images(self):
+    def test_legacy_json_restores_text_and_skips_absolute_image_paths(self):
         first = self.snip("add", "--stdin", "--category", "Examples", "--title", "Café", stdin="\nbody\r\n\n\n")
         self.snip("used", first["id"])
         self.snip("add", "--stdin", stdin="Uncategorized")
@@ -902,6 +912,7 @@ exit 1''')
         exported = self.snip("export", "--format", "json")
         self.assertEqual((exported["format"], exported["version"]), ("snip", 1))
         image_record = next(item for item in exported["items"] if item["id"] == image["id"])
+        self.assertTrue(Path(image_record["path"]).is_absolute())
         self.assertEqual(Path(image_record["path"]).read_bytes(), PNG)
         self.assertEqual(Path(image_record["path"]).stat().st_nlink, 1)
         self.assertEqual((image_record["mime"], image_record["body"]), ("image/png", ""))
@@ -914,30 +925,190 @@ exit 1''')
         result = self.run_snip("export", "--output", output)
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(json.loads(output.read_text()), exported)
-        self.assertEqual(self.snip("import", output), {"imported": 0, "skipped": 4})
-        stale_mime = json.loads(output.read_text())
-        next(item for item in stale_mime["items"] if item["kind"] == "image")["mime"] = "image/jpeg"
-        output.write_text(json.dumps(stale_mime))
+        existing = self.run_snip("import", output)
+        self.assertEqual(existing.returncode, 0, existing.stderr)
+        self.assertEqual(json.loads(existing.stdout), {"imported": 0, "skipped": 4})
+        self.assertEqual(existing.stderr, "")
+
         self.env["SNIP_DATA_DIR"] = str(self.root / "restored")
-        self.assertEqual(self.snip("import", output), {"imported": 4, "skipped": 0})
-        self.assertEqual(self.snip("import", output), {"imported": 0, "skipped": 4})
+        result = self.run_snip("import", output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"imported": 3, "skipped": 1})
+        self.assertEqual(result.stderr.splitlines(), ["Skipped 1 image item(s): 1 outside the export's images folder"])
         restored = self.snip("export")
-        self.assertEqual([item["contentHash"] for item in restored["items"]],
-                         [item["contentHash"] for item in exported["items"]])
         self.assertEqual([tab["name"] for tab in restored["categories"]], ["Examples", "Empty", "Screenshots"])
-        from_backup = {item["contentHash"]: item for item in exported["items"]}
-        for item in restored["items"]:
-            expected = from_backup.pop(item["contentHash"]).copy()
-            for row in (item, expected):
-                row.pop("id")
-            if item["kind"] == "image":
-                copy = Path(item.pop("path"))
-                original = Path(expected.pop("path"))
-                self.assertEqual(copy.parent, Path(self.env["SNIP_DATA_DIR"]) / "images")
-                self.assertEqual(copy.read_bytes(), original.read_bytes())
-                self.assertEqual(copy.stat().st_nlink, 1)
-            self.assertEqual(item, expected)
-        self.assertFalse(from_backup)
+        expected = json.loads(skip.stdout)["items"]
+        for item in restored["items"] + expected:
+            item.pop("id")
+        self.assertEqual(restored["items"], expected)
+        self.assertFalse((Path(self.env["SNIP_DATA_DIR"]) / "images").exists())
+
+    def test_sidecar_import_copies_managed_image_and_mixes_text_and_rejections(self):
+        digest = "AB" * 32
+        bundle, sidecar = self.write_bundle(
+            {"title": "A note", "body": "Saved text"},
+            self.image_record("photo.jpg", contentHash=digest, mime="image/jpeg", categoryId=7),
+            self.image_record("renamed.png", categoryId=7),
+            categories=[{"id": 7, "name": "Shots"}],
+        )
+        sidecar.mkdir()
+        source = sidecar / "photo.jpg"
+        source.write_bytes(PNG)
+        (sidecar / "renamed.png").write_text("not an image")
+        result = self.run_snip("import", bundle)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"imported": 2, "skipped": 1})
+        self.assertEqual(result.stderr.splitlines(), ["Skipped 1 image item(s): 1 not a supported image"])
+        text, image = self.snip("snapshot")["items"]
+        self.assertEqual((text["body"], image["categoryName"]), ("Saved text", "Shots"))
+        self.assertFalse(image["imageMissing"])
+        (saved,) = [item for item in self.snip("export")["items"] if item["kind"] == "image"]
+        self.assertEqual((saved["contentHash"], saved["mime"]), (digest, "image/png"))
+        owned = Path(saved["path"])
+        self.assertEqual(owned, Path(self.env["SNIP_DATA_DIR"]) / "images" / f"{digest}.png")
+        source.write_bytes(OTHER_PNG)
+        self.assertEqual(owned.read_bytes(), PNG)
+        source.unlink()
+        result = self.run_snip("import", bundle)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"imported": 0, "skipped": 3})
+        self.assertEqual(result.stderr.splitlines(), ["Skipped 1 image item(s): 1 not a supported image"])
+        self.assertEqual(list(owned.parent.iterdir()), [owned])
+
+    def test_sidecar_import_skips_invalid_paths_and_hashes(self):
+        outside = self.root / "outside.png"
+        outside.write_bytes(PNG)
+        invalid_paths = ("", None, 7, [], str(outside), "../outside.png", "sub/x.png", r"sub\x.png",
+                         "nul\0.png", ".", "..", ".hidden.png", "x" * 256, "é" * 128, "\ud800.png")
+        no_path = self.image_record("no-path.png")
+        no_path.pop("path")
+        no_hash = self.image_record("no-hash.png")
+        no_hash.pop("contentHash")
+        invalid_hashes = (None, 123, "g" * 64, "a" * 63, "a" * 65)
+        bundle, sidecar = self.write_bundle(
+            *(self.image_record(path) for path in invalid_paths), no_path, no_hash,
+            *(self.image_record("valid.png", contentHash=digest) for digest in invalid_hashes),
+        )
+        sidecar.mkdir()
+        (sidecar / "valid.png").write_bytes(PNG)
+        (sidecar / ".hidden.png").write_bytes(PNG)
+        (sidecar / "sub").mkdir()
+        (sidecar / "sub" / "x.png").write_bytes(PNG)
+        (sidecar / r"sub\x.png").write_bytes(PNG)
+        (sidecar / "no-hash.png").write_bytes(PNG)
+        path_count, hash_count = len(invalid_paths) + 1, len(invalid_hashes) + 1
+        result = self.run_snip("import", bundle)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"imported": 0, "skipped": path_count + hash_count})
+        self.assertEqual(result.stderr.splitlines(), [f"Skipped {path_count + hash_count} image item(s): "
+                         f"{path_count} outside the export's images folder, {hash_count} invalid image content hash"])
+        self.assertEqual(self.snip("snapshot")["items"], [])
+        self.assertFalse((Path(self.env["SNIP_DATA_DIR"]) / "images").exists())
+
+    def test_sidecar_import_skips_unsafe_files(self):
+        names = ("missing.png", "link.png", "hard.png", "fifo.png", "folder.png", "text.png", "huge.png")
+        bundle, sidecar = self.write_bundle(*(self.image_record(name) for name in names))
+        outside = self.root / "outside.png"
+        outside.write_bytes(PNG)
+        sidecar.mkdir()
+        (sidecar / "link.png").symlink_to(outside)
+        (sidecar / "hard.png").hardlink_to(outside)
+        os.mkfifo(sidecar / "fifo.png")
+        (sidecar / "folder.png").mkdir()
+        (sidecar / "text.png").write_text("not an image")
+        with (sidecar / "huge.png").open("wb") as file:
+            file.write(PNG)
+            file.truncate(64 * 1024 * 1024 + 1)
+        result = self.run_snip("import", bundle)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"imported": 0, "skipped": len(names)})
+        self.assertEqual(result.stderr.splitlines(), ["Skipped 7 image item(s): 1 image file missing, "
+                         "1 image file is a symlink, 1 image file must have exactly one hard link, "
+                         "2 not a regular file, 1 not a supported image, 1 image exceeds the 64 MiB size limit"])
+        self.assertEqual(self.snip("snapshot")["items"], [])
+        self.assertFalse((Path(self.env["SNIP_DATA_DIR"]) / "images").exists())
+
+    def test_sidecar_import_requires_real_sidecar_directory(self):
+        bundle, sidecar = self.write_bundle(self.image_record("good.png"))
+        # Neither a same-directory attachment nor a symlink to a valid directory counts.
+        (self.root / "good.png").write_bytes(PNG)
+        real = self.root / "real-sidecar"
+        real.mkdir()
+        (real / "good.png").write_bytes(PNG)
+        for case in ("missing", "symlink", "file"):
+            with self.subTest(case=case):
+                if case == "symlink":
+                    sidecar.symlink_to(real, target_is_directory=True)
+                elif case == "file":
+                    sidecar.write_bytes(PNG)
+                result = self.run_snip("import", bundle)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {"imported": 0, "skipped": 1})
+                self.assertEqual(result.stderr.splitlines(),
+                                 ["Skipped 1 image item(s): 1 export's images folder is missing or not a real directory"])
+                self.assertEqual(self.snip("snapshot")["items"], [])
+                self.assertFalse((Path(self.env["SNIP_DATA_DIR"]) / "images").exists())
+                sidecar.unlink(missing_ok=True)
+
+    def test_sidecar_import_copies_the_open_file_even_if_its_name_changes(self):
+        bundle, sidecar = self.write_bundle(self.image_record("good.png"))
+        sidecar.mkdir()
+        source = sidecar / "good.png"
+        source.write_bytes(PNG)
+        with patch.dict(os.environ, self.env):
+            backend = runpy.run_path(str(SNIP))
+        original_fstat = os.fstat
+
+        def swap_after_check(fd):
+            info = original_fstat(fd)
+            if source.exists() and info.st_ino == source.stat().st_ino and info.st_dev == source.stat().st_dev:
+                source.rename(sidecar / "old.png")
+                source.write_bytes(OTHER_PNG)
+            return info
+
+        with closing(backend["connect"]()) as db, patch("os.fstat", side_effect=swap_after_check):
+            self.assertEqual(backend["import_library"](db, bundle), {"imported": 1, "skipped": 0})
+            (owned,) = (Path(self.env["SNIP_DATA_DIR"]) / "images").iterdir()
+        self.assertEqual(source.read_bytes(), OTHER_PNG)
+        self.assertEqual(owned.read_bytes(), PNG)
+
+    def test_import_abort_cleans_new_images_and_rolls_back_database(self):
+        self.write_image()
+        saved = self.snip("pin-inbox", "--ref", self.ref())["id"]
+        old_item = self.snip("snapshot")["items"][0]
+        existing = Path(old_item["path"])
+        records = [self.image_record(name, categoryId=7) for name in ("first.png", "second.png")]
+        bundle, sidecar = self.write_bundle(
+            {"title": "A note", "body": "New text"}, *records, categories=[{"id": 7, "name": "Shots"}],
+        )
+        sidecar.mkdir()
+        for record in records:
+            (sidecar / record["path"]).write_bytes(OTHER_PNG)
+        first = existing.parent / f"{records[0]['contentHash']}.png"
+        second = existing.parent / f"{records[1]['contentHash']}.png"
+        with patch.dict(os.environ, self.env):
+            backend = runpy.run_path(str(SNIP))
+        replace = Path.replace
+
+        def fail_second(path, target):
+            if target == second:
+                self.assertEqual(first.read_bytes(), OTHER_PNG)
+                raise OSError(error_code, os.strerror(error_code))
+            return replace(path, target)
+
+        for error_code in (errno.ENOSPC, errno.EACCES):
+            with self.subTest(error_code=error_code), closing(backend["connect"]()) as db:
+                stderr = io.StringIO()
+                with (patch.object(Path, "replace", fail_second), redirect_stderr(stderr),
+                      self.assertRaises(OSError) as error):
+                    backend["import_library"](db, bundle)
+                self.assertEqual(error.exception.errno, error_code)
+                self.assertEqual(stderr.getvalue(), "")
+                self.assertEqual(list(existing.parent.iterdir()), [existing])
+                self.assertEqual(existing.read_bytes(), PNG)
+                self.assertEqual(db.execute("SELECT id FROM items").fetchone()[0], saved)
+                self.assertEqual(backend["snapshot"](db)["items"], [old_item])
+                self.assertEqual(backend["library_categories"](db), [])
 
     def test_json_preserves_swapped_order_and_prepends_only_new_items(self):
         first = self.add_text("A", "Work", pinned=True)
@@ -1012,6 +1183,23 @@ exit 1''')
         self.assertEqual(saved[title]["categoryName"], "A/B%20")
         self.assertIsNone(saved["Uncategorized"]["categoryId"])
         self.assertTrue(saved["Uncategorized"]["pinned"])
+
+    def test_markdown_import_skips_symlinks_and_nonregular_entries(self):
+        directory = self.root / "markdown"
+        directory.mkdir()
+        (directory / "Keep.md").write_text("## Kept\nUseful text\n")
+        outside = self.root / "Elsewhere.md"
+        outside.write_text("## Ignored\nOutside text\n")
+        (directory / "Link.md").symlink_to(outside)
+        (directory / "Folder.md").mkdir()
+        fifo = directory / "Pipe.md"
+        os.mkfifo(fifo)
+        self.assertEqual(self.snip("import", directory), {"imported": 1, "skipped": 0})
+        snapshot = self.snip("snapshot")
+        self.assertEqual([item["body"] for item in snapshot["items"]], ["Useful text"])
+        self.assertEqual([tab["name"] for tab in snapshot["categories"]], ["Keep"])
+        self.assertEqual(self.snip("import", fifo, success=False).splitlines(),
+                         ["snip: Markdown import requires a regular file"])
 
     def test_import_single_markdown_and_reject_invalid_json(self):
         source = self.root / "Shell.md"

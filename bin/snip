@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing, nullcontext
+from collections import Counter
+from contextlib import ExitStack, closing, nullcontext
+import errno
 import hashlib
 import io
 import json
@@ -47,6 +49,7 @@ TEXT_MIME = "text/plain;charset=utf-8"
 IMAGE_MISSING = "Image file missing"
 IMAGE_TOO_LARGE = "Image exceeds the 64 MiB size limit"
 MAX_IMAGE_BYTES = 64 * 1024 * 1024
+IMAGE_HASH = re.compile(r"[a-fA-F0-9]{64}")
 ITEM_FIELDS = (
     "id, category_id AS categoryId, kind, title, body, path, mime, content_hash AS contentHash, "
     "pinned, created_at AS createdAt, updated_at AS updatedAt, last_used_at AS lastUsedAt"
@@ -459,14 +462,14 @@ class ImageRejected(ValueError):
     """The source cannot be saved as an image."""
 
 
-def store_image(source: Path | BinaryIO, digest: str) -> tuple[str, str]:
+def store_image(source: Path | BinaryIO, digest: str, *, pending: ExitStack | None = None) -> tuple[str, str]:
     if isinstance(source, Path):
         if image_missing(str(source)):
             raise ImageRejected(IMAGE_MISSING)
         with source.open("rb") as image:
             if os.fstat(image.fileno()).st_size > MAX_IMAGE_BYTES:
                 raise ImageRejected(IMAGE_TOO_LARGE)
-            return store_image(image, digest)
+            return store_image(image, digest, pending=pending)
 
     header = source.read(24)
     kind = sniff_image(header)
@@ -476,7 +479,7 @@ def store_image(source: Path | BinaryIO, digest: str) -> tuple[str, str]:
     size = len(header)
     if size > MAX_IMAGE_BYTES:
         raise ImageRejected(IMAGE_TOO_LARGE)
-    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+    if not IMAGE_HASH.fullmatch(digest):
         raise ValueError("Invalid saved image hash")
     directory = DATA_DIR.resolve() / "images"
     if directory.is_symlink():
@@ -494,7 +497,10 @@ def store_image(source: Path | BinaryIO, digest: str) -> tuple[str, str]:
                 if size > MAX_IMAGE_BYTES:
                     raise ImageRejected(IMAGE_TOO_LARGE)
                 temporary.write(chunk)
+        existed = pending is not None and os.path.lexists(target)
         copy.replace(target)
+        if pending is not None and not existed:
+            pending.callback(target.unlink, missing_ok=True)
     finally:
         if copy is not None:
             copy.unlink(missing_ok=True)
@@ -726,36 +732,73 @@ def category_for_name(connection: sqlite3.Connection, name: str) -> int:
     return connection.execute("SELECT id FROM categories WHERE name = ? COLLATE NOCASE", (name,)).fetchone()[0]
 
 
+def open_import_sidecar(path: Path, opened: ExitStack) -> int | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    opened.callback(os.close, fd)
+    return fd
+
+
+def import_image_name(name: object) -> bool:
+    return (command_text(name) and bool(name) and not name.startswith(".")
+            and "/" not in name and "\\" not in name and len(os.fsencode(name)) <= 255)
+
+
+def copy_imported_image(sidecar_fd: int | None, name: str, digest: str, pending: ExitStack) -> tuple[str, str]:
+    if sidecar_fd is None:
+        raise ImageRejected("Export's images folder is missing or not a real directory")
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=sidecar_fd)
+    except FileNotFoundError:
+        raise ImageRejected(IMAGE_MISSING) from None
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ImageRejected("Image file is a symlink") from None
+        raise ImageRejected("Could not open image file") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ImageRejected("Not a regular file")
+        if info.st_nlink != 1:
+            raise ImageRejected("Image file must have exactly one hard link")
+        if info.st_size > MAX_IMAGE_BYTES:
+            raise ImageRejected(IMAGE_TOO_LARGE)
+        with open(fd, "rb", closefd=False) as image:
+            return store_image(image, digest, pending=pending)
+    finally:
+        os.close(fd)
+
+
 def insert_imported_item(
-    connection: sqlite3.Connection, category_id: int | None, item: dict[str, object], source_dir: Path,
-    position: int,
+    connection: sqlite3.Connection, category_id: int | None, item: dict[str, object], sidecar_fd: int | None,
+    position: int, pending: ExitStack,
 ) -> bool:
     kind = item.get("kind", "text")
     title = item.get("title")
     body = item.get("body", "")
     path = item.get("path", "")
-    mime = item.get("mime", "text/plain" if kind == "text" else "image/png")
+    mime = item.get("mime", "text/plain")
     pinned = item.get("pinned", category_id is None)
     dates = tuple(item.get(field) for field in ("createdAt", "updatedAt", "lastUsedAt"))
-    if (kind not in ("text", "image") or not isinstance(title, str) or not isinstance(body, str)
-            or not command_text(path) or not command_text(mime) or not isinstance(pinned, bool)
-            or any(date is not None and not isinstance(date, str) for date in dates)):
-        raise ValueError("Invalid item in Snip import")
-    digest = content_hash(kind, body, path)
     if kind == "image":
-        if not path:
-            raise ValueError("An imported image must have a path")
-        # The exported hash identifies the original clipboard path, not Snip's copy.
-        recorded = item.get("contentHash")
-        if isinstance(recorded, str) and re.fullmatch(r"[a-f0-9]{64}", recorded):
-            digest = recorded
+        digest = item.get("contentHash")
+        if not isinstance(digest, str) or not IMAGE_HASH.fullmatch(digest):
+            raise ImageRejected("Invalid image content hash")
+        # Old absolute-path exports still count as duplicates when their item is already saved.
         if connection.execute("SELECT 1 FROM items WHERE content_hash = ?", (digest,)).fetchone():
             return False
-        image = (source_dir / path).absolute()
-        if image_missing(str(image)):
-            path = str(image)
-        else:
-            path, mime = store_image(image, digest)
+        if not import_image_name(path):
+            raise ImageRejected("Outside the export's images folder")
+    if (kind not in ("text", "image") or not isinstance(title, str) or not isinstance(body, str)
+            or not isinstance(pinned, bool) or any(date is not None and not isinstance(date, str) for date in dates)
+            or (kind == "text" and (not command_text(path) or not command_text(mime)))):
+        raise ValueError("Invalid item in Snip import")
+    if kind == "image":
+        path, mime = copy_imported_image(sidecar_fd, path, digest, pending)
+    else:
+        digest = content_hash(kind, body, path)
     cursor = connection.execute(
         "INSERT INTO items(category_id, kind, title, body, path, mime, content_hash, pinned, position, "
         "created_at, updated_at, last_used_at) "
@@ -766,8 +809,34 @@ def insert_imported_item(
     return cursor.rowcount == 1
 
 
+def read_import_markdown(path: Path, *, in_directory: bool) -> str | None:
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    try:
+        if in_directory:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                return None
+            flags |= os.O_NOFOLLOW
+        elif not path.is_file():
+            raise ValueError("Markdown import requires a regular file")
+        fd = os.open(path, flags)
+    except OSError as error:
+        if in_directory and error.errno in (errno.ENOENT, errno.ELOOP):
+            return None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            if in_directory:
+                return None
+            raise ValueError("Markdown import requires a regular file")
+        with open(fd, "r", encoding="utf-8", newline="", closefd=False) as markdown:
+            return markdown.read()
+    finally:
+        os.close(fd)
+
+
 def read_import(path: Path):
-    if not path.is_dir() and path.suffix.lower() != ".md":
+    in_directory = path.is_dir()
+    if not in_directory and path.suffix.lower() != ".md":
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (ValueError, RecursionError):
@@ -791,30 +860,44 @@ def read_import(path: Path):
             if category_id is not None and (type(category_id) is not int or category_id not in categories):
                 raise ValueError("Item refers to an unknown category in Snip export")
             items.append((categories.get(category_id), item))
-        return list(categories.values()), items, path.parent
+        return list(categories.values()), items, path.with_name(path.name + ".images")
 
-    files = sorted(path.glob("*.md")) if path.is_dir() else [path]
+    files = sorted(path.glob("*.md")) if in_directory else [path]
     categories = []
     items = []
     for file in files:
-        if file.is_dir():
+        raw = read_import_markdown(file, in_directory=in_directory)
+        if raw is None:
             continue
         category = None if file.stem == "Pinned" else unquote(file.stem)
         if category is not None:
             categories.append(category)
-        raw = file.read_bytes().decode("utf-8")
         items.extend((category, {"title": title, "body": body}) for title, body in markdown_items(raw))
-    return categories, items, path.parent
+    return categories, items, None
 
 
 def import_library(connection: sqlite3.Connection, path: Path) -> dict[str, int]:
-    categories, items, source_dir = read_import(path)
-    with connection:
+    categories, items, sidecar = read_import(path)
+    imported = 0
+    reasons = Counter()
+    with ExitStack() as opened, connection, ExitStack() as pending:
+        sidecar_fd = open_import_sidecar(sidecar, opened) if sidecar is not None else None
         connection.execute("BEGIN IMMEDIATE")
         category_ids = {name: category_for_name(connection, name) for name in categories}
         start = first_position(connection, len(items))
-        imported = sum(insert_imported_item(connection, category_ids.get(category), item, source_dir, start + offset)
-                       for offset, (category, item) in enumerate(items))
+        for offset, (category, item) in enumerate(items):
+            try:
+                imported += insert_imported_item(connection, category_ids.get(category), item, sidecar_fd,
+                                                 start + offset, pending)
+            except ImageRejected as error:
+                message = str(error)
+                reasons[message[:1].lower() + message[1:]] += 1
+        # Keep the write lock until the new files are committed or cleaned up.
+        connection.commit()
+        pending.pop_all()
+    if reasons:
+        summary = ", ".join(f"{count} {reason}" for reason, count in reasons.items())
+        print(f"Skipped {sum(reasons.values())} image item(s): {summary}", file=sys.stderr)
     return {"imported": imported, "skipped": len(items) - imported}
 
 
