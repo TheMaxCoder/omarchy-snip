@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing, nullcontext
-import errno
 import hashlib
 import io
 import json
@@ -20,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import BinaryIO, NamedTuple
 from urllib.parse import unquote
 
 
@@ -45,6 +45,8 @@ PLUGIN_ID = "themaxcoder.snip"
 PASTE_TOOL = "omarchy-clipboard-paste-file"
 TEXT_MIME = "text/plain;charset=utf-8"
 IMAGE_MISSING = "Image file missing"
+IMAGE_TOO_LARGE = "Image exceeds the 64 MiB size limit"
+MAX_IMAGE_BYTES = 64 * 1024 * 1024
 ITEM_FIELDS = (
     "id, category_id AS categoryId, kind, title, body, path, mime, content_hash AS contentHash, "
     "pinned, created_at AS createdAt, updated_at AS updatedAt, last_used_at AS lastUsedAt"
@@ -98,9 +100,13 @@ def migrate_saved_images(connection: sqlite3.Connection) -> None:
     rows = connection.execute("SELECT id, path, content_hash FROM items WHERE kind = 'image'")
     for row in rows.fetchall():
         path = Path(row["path"])
-        if not path.resolve().is_relative_to(data_dir) and path.is_file():
-            owned = store_image(path, row["content_hash"])
-            connection.execute("UPDATE items SET path = ? WHERE id = ?", (owned, row["id"]))
+        if image_missing(str(path)) or path.resolve().is_relative_to(data_dir):
+            continue
+        try:
+            owned, mime = store_image(path, row["content_hash"])
+        except ImageRejected:
+            continue
+        connection.execute("UPDATE items SET path = ?, mime = ? WHERE id = ?", (owned, mime, row["id"]))
 
 
 def migrate_item_positions(connection: sqlite3.Connection) -> None:
@@ -196,20 +202,24 @@ def text_subtitle(title: str, text: str) -> str:
     return f"{count} line{'' if count == 1 else 's'} · {len(text)} chars"
 
 
-def image_subtitle(path: str, mime: str) -> str:
+def image_subtitle(mime: str, header: bytes = b"", size: int | None = None) -> str:
     """Describe an image by format, pixel size (PNG), and file size."""
     parts = [(mime.rpartition("/")[2] or "image").upper()]
-    try:
-        with open(path, "rb") as image:
-            header = image.read(24)
-            size = os.fstat(image.fileno()).st_size
-    except OSError:
+    if size is None:
         return parts[0] + " · file missing"
     if header[:8] == b"\x89PNG\r\n\x1a\n" and header[12:16] == b"IHDR":
         width, height = int.from_bytes(header[16:20], "big"), int.from_bytes(header[20:24], "big")
         parts.append(f"{width}×{height}")
     parts.append(f"{size / 1024:.0f} KB" if size < 1024 * 1024 else f"{size / 1024 / 1024:.1f} MB")
     return " · ".join(parts)
+
+
+def inbox_image_subtitle(path: str, mime: str) -> str:
+    try:
+        with open(path, "rb") as image:
+            return image_subtitle(mime, image.read(24), os.fstat(image.fileno()).st_size)
+    except OSError:
+        return image_subtitle(mime)
 
 
 def key_binding(spec: object) -> tuple[frozenset[str], str] | None:
@@ -350,7 +360,7 @@ def load_clipboard() -> list[dict[str, object]]:
                     "body": "",
                     "path": path,
                     "mime": str(entry.get("mime", "image/png")),
-                    "subtitle": image_subtitle(path, str(entry.get("mime", "image/png"))),
+                    "subtitle": inbox_image_subtitle(path, str(entry.get("mime", "image/png"))),
                 }
             )
             continue
@@ -391,48 +401,120 @@ def image_missing(path: str) -> bool:
         return True
 
 
-def store_image(source: Path, digest: str) -> str:
-    if image_missing(str(source)):
-        raise ValueError(IMAGE_MISSING)
+def sniff_image(header: bytes) -> tuple[str, str] | None:
+    for signatures, mime, suffix in (
+        ((b"\x89PNG\r\n\x1a\n",), "image/png", ".png"),
+        ((b"\xff\xd8\xff",), "image/jpeg", ".jpg"),
+        ((b"GIF87a", b"GIF89a"), "image/gif", ".gif"),
+        ((b"BM",), "image/bmp", ".bmp"),
+        ((b"II*\0", b"MM\0*"), "image/tiff", ".tiff"),
+    ):
+        if header.startswith(signatures):
+            return mime, suffix
+    if header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    return None
+
+
+def saved_image_path(path: str) -> Path | None:
+    if not path or not command_text(path):
+        return None
+    try:
+        candidate = Path(path)
+        directory = DATA_DIR.resolve() / "images"
+        if candidate.parent.resolve(strict=True) == directory:
+            # Read the managed path, not any alias used to reach its parent.
+            return directory / candidate.name
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+class ManagedImage(NamedTuple):
+    path: Path
+    mime: str
+    header: bytes
+    size: int
+
+
+def managed_image(path: str) -> ManagedImage | None:
+    candidate = saved_image_path(path)
+    if candidate is None:
+        return None
+    try:
+        if not stat.S_ISREG(candidate.lstat().st_mode):
+            return None
+        with open(os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as image:
+            info = os.fstat(image.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            header = image.read(24)
+    except OSError:
+        return None
+    kind = sniff_image(header)
+    return ManagedImage(candidate, kind[0], header, info.st_size) if kind else None
+
+
+class ImageRejected(ValueError):
+    """The source cannot be saved as an image."""
+
+
+def store_image(source: Path | BinaryIO, digest: str) -> tuple[str, str]:
+    if isinstance(source, Path):
+        if image_missing(str(source)):
+            raise ImageRejected(IMAGE_MISSING)
+        with source.open("rb") as image:
+            if os.fstat(image.fileno()).st_size > MAX_IMAGE_BYTES:
+                raise ImageRejected(IMAGE_TOO_LARGE)
+            return store_image(image, digest)
+
+    header = source.read(24)
+    kind = sniff_image(header)
+    if kind is None:
+        raise ImageRejected("Not a supported image")
+    mime, suffix = kind
+    size = len(header)
+    if size > MAX_IMAGE_BYTES:
+        raise ImageRejected(IMAGE_TOO_LARGE)
+    if not re.fullmatch(r"[a-f0-9]{64}", digest):
+        raise ValueError("Invalid saved image hash")
     directory = DATA_DIR.resolve() / "images"
     if directory.is_symlink():
         raise ValueError("Snip's images directory must not be a symlink")
     directory.mkdir(exist_ok=True)
-    if not re.fullmatch(r"[a-f0-9]{64}", digest):
-        raise ValueError("Invalid saved image hash")
-    # Keep the original clipboard digest as the saved item's identity.
-    suffix = source.suffix or ".img"
+    # Keep the clipboard digest as the item identity; the suffix comes from the bytes.
     target = directory / (digest + suffix)
-    if target.is_symlink():
-        raise ValueError("Snip's saved image path must not be a symlink")
-    if target.is_file():
-        return str(target)
+    copy = None
     try:
-        os.link(source.resolve(), target)
-    except OSError as error:
-        if error.errno not in (errno.EXDEV, errno.EPERM):
-            raise
         with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temporary:
             copy = Path(temporary.name)
-        try:
-            shutil.copyfile(source, copy)
-            copy.replace(target)
-        finally:
+            temporary.write(header)
+            while chunk := source.read(min(1024 * 1024, MAX_IMAGE_BYTES - size + 1)):
+                size += len(chunk)
+                if size > MAX_IMAGE_BYTES:
+                    raise ImageRejected(IMAGE_TOO_LARGE)
+                temporary.write(chunk)
+        copy.replace(target)
+    finally:
+        if copy is not None:
             copy.unlink(missing_ok=True)
-    return str(target)
+    return str(target), mime
 
 
 def delete_item(connection: sqlite3.Connection, item: sqlite3.Row) -> None:
     connection.execute("DELETE FROM items WHERE id = ?", (item["id"],))
-    if item["kind"] != "image" or not item["path"]:
+    if item["kind"] != "image":
         return
-    path = Path(item["path"])
-    if path.parent.resolve() != DATA_DIR.resolve() / "images":
+    path = saved_image_path(item["path"])
+    if path is None:
         return
     for row in connection.execute("SELECT path FROM items WHERE kind = 'image'"):
-        if Path(row["path"]).resolve() == path.resolve():
+        if saved_image_path(row["path"]) == path:
             return
-    path.unlink(missing_ok=True)
+    try:
+        path.unlink(missing_ok=True)
+    except IsADirectoryError:
+        pass
 
 
 def first_position(connection: sqlite3.Connection, count: int = 1) -> int:
@@ -474,18 +556,18 @@ def upsert_clipboard_item(
 ) -> int:
     entry = clipboard_entry(ref)
     kind = entry["kind"]
-    path = entry["path"]
+    path, mime = entry["path"], entry["mime"]
     if kind == "image":
-        path = store_image(Path(path), ref)
+        path, mime = store_image(Path(path), ref)
     row = connection.execute(
         "INSERT INTO items "
         "(category_id, kind, title, body, path, mime, content_hash, pinned, position) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
         "ON CONFLICT(content_hash) DO UPDATE SET "
         "category_id = COALESCE(excluded.category_id, items.category_id), "
-        "pinned = MAX(items.pinned, excluded.pinned), path = excluded.path, "
+        "pinned = MAX(items.pinned, excluded.pinned), path = excluded.path, mime = excluded.mime, "
         "position = excluded.position, updated_at = CURRENT_TIMESTAMP RETURNING id",
-        (category_id, kind, entry["title"], entry["body"], path, entry["mime"], ref, int(pin),
+        (category_id, kind, entry["title"], entry["body"], path, mime, ref, int(pin),
          first_position(connection)),
     ).fetchone()
     return int(row[0])
@@ -525,9 +607,13 @@ def snapshot(connection: sqlite3.Connection) -> dict[str, object]:
         item.pop("lastUsedAt")
         item["categoryName"] = names.get(item["categoryId"], "")
         if item["kind"] == "image":
-            item["imageMissing"] = image_missing(item["path"])
-        if item["kind"] == "image":
-            item["subtitle"] = image_subtitle(item["path"], item["mime"])
+            image = managed_image(item["path"])
+            item["imageMissing"] = image is None
+            if image is None:
+                item["subtitle"] = image_subtitle(item["mime"])
+            else:
+                item["path"] = str(image.path)
+                item["subtitle"] = image_subtitle(image.mime, image.header, image.size)
         else:
             item["subtitle"] = text_subtitle(item["title"], item["body"])
     return {
@@ -659,14 +745,17 @@ def insert_imported_item(
     if kind == "image":
         if not path:
             raise ValueError("An imported image must have a path")
-        # The exported hash identifies the original clipboard path, not Snip's link.
+        # The exported hash identifies the original clipboard path, not Snip's copy.
         recorded = item.get("contentHash")
         if isinstance(recorded, str) and re.fullmatch(r"[a-f0-9]{64}", recorded):
             digest = recorded
         if connection.execute("SELECT 1 FROM items WHERE content_hash = ?", (digest,)).fetchone():
             return False
         image = (source_dir / path).absolute()
-        path = str(image) if image_missing(str(image)) else store_image(image, digest)
+        if image_missing(str(image)):
+            path = str(image)
+        else:
+            path, mime = store_image(image, digest)
     cursor = connection.execute(
         "INSERT INTO items(category_id, kind, title, body, path, mime, content_hash, pinned, position, "
         "created_at, updated_at, last_used_at) "
@@ -767,10 +856,18 @@ def require_tool(name: str) -> None:
         raise ValueError(f"{name} not found on PATH")
 
 
-def paste_item(item: sqlite3.Row | dict[str, object], copy_only: bool) -> None:
+def paste_item(item: sqlite3.Row | dict[str, object], copy_only: bool, *, inbox: bool) -> None:
     is_image = item["kind"] == "image"
-    if is_image and image_missing(item["path"]):
-        raise ValueError(IMAGE_MISSING)
+    if is_image:
+        path, mime = item["path"], item["mime"]
+        if inbox:
+            if image_missing(path):
+                raise ValueError(IMAGE_MISSING)
+        else:
+            image = managed_image(path)
+            if image is None:
+                raise ValueError(IMAGE_MISSING)
+            path, mime = str(image.path), image.mime
     tool = paste_tool()
     if not tool:
         raise ValueError(f"{PASTE_TOOL} not found in OMARCHY_PATH or on PATH")
@@ -782,7 +879,7 @@ def paste_item(item: sqlite3.Row | dict[str, object], copy_only: bool) -> None:
                "Omarchy could not paste the item; check wl-copy and wtype")
     # Some versions of the helper report wl-copy errors on stderr but exit 0.
     if is_image:
-        run_command([*argv, item["mime"], item["path"]], failure, fail_on_stderr=True)
+        run_command([*argv, mime, path], failure, fail_on_stderr=True)
         return
     temporary_path = None
     try:
@@ -1192,7 +1289,7 @@ def main() -> int:
                         ).fetchone()
                         if item is None:
                             raise ValueError("snippet no longer exists")
-                    paste_item(item, args.copy_only)
+                    paste_item(item, args.copy_only, inbox=args.ref is not None)
                 if item_id is not None:
                     with connection:
                         connection.execute(

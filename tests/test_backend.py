@@ -1,20 +1,26 @@
+from base64 import b64decode
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import runpy
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 REPO = Path(__file__).resolve().parents[1]
 SNIP = REPO / "bin/snip"
 DEFAULTS = json.loads((REPO / "config.example.json").read_text(encoding="utf-8"))
+PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==")
+OTHER_PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==")
+GIF = b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
 
 
 class BackendTests(unittest.TestCase):
@@ -66,10 +72,10 @@ class BackendTests(unittest.TestCase):
     def ref(self):
         return self.snip("snapshot")["inbox"][0]["ref"]
 
-    def write_image(self):
-        source = self.root / "clipboard.png"
-        source.write_bytes(b"example image bytes")
-        self.history.write_text(json.dumps([{"type": "image", "path": str(source), "mime": "image/png"}]))
+    def write_image(self, data=PNG, *, filename="clipboard.png", mime="image/png"):
+        source = self.root / filename
+        source.write_bytes(data)
+        self.history.write_text(json.dumps([{"type": "image", "path": str(source), "mime": mime}]))
         return source
 
     def write_config(self, value):
@@ -381,20 +387,24 @@ exit 1''')
         self.snip("paste", "--ref", self.ref())
         self.assertFalse(notice.exists())
 
-    def test_image_is_linked_and_pastes_after_source_is_deleted(self):
+    def test_image_is_copied_with_sniffed_type_and_survives_source_changes(self):
         self.paste_stub()
-        source = self.write_image()
-        ref = self.ref()
+        source = self.write_image(filename="clipboard.jpg", mime="image/jpeg")
+        inbox = self.snip("snapshot")["inbox"][0]
+        ref = inbox["ref"]
         self.assertEqual(ref, hashlib.sha256(f"image\0{source}".encode()).hexdigest())
+        self.assertEqual(inbox["subtitle"], "JPEG · 1×1 · 0 KB")
         self.snip("paste", "--ref", ref)
         argv, _ = json.loads((self.root / "paste-args.json").read_text())
-        self.assertEqual(argv, ["image/png", str(source)])
+        self.assertEqual(argv, ["image/jpeg", str(source)])
         item_id = self.snip("pin-inbox", "--ref", ref)["id"]
         item = self.snip("snapshot")["items"][0]
         owned = Path(item["path"])
         self.assertEqual(owned, Path(self.env["SNIP_DATA_DIR"]) / "images" / f"{ref}.png")
-        self.assertTrue(owned.samefile(source))
-        data = source.read_bytes()
+        self.assertEqual(item["mime"], "image/png")
+        self.assertEqual(owned.stat().st_mode & 0o777, 0o600)
+        source.write_bytes(OTHER_PNG)
+        self.assertEqual(owned.read_bytes(), PNG)
         source.unlink()
         snapshot = self.snip("snapshot")
         self.assertTrue(snapshot["inbox"][0]["imageMissing"])
@@ -402,7 +412,7 @@ exit 1''')
         self.snip("paste", "--id", item_id, "--copy-only")
         argv, _ = json.loads((self.root / "paste-args.json").read_text())
         self.assertEqual(argv, ["--copy-only", "image/png", str(owned)])
-        self.assertEqual((self.root / "paste-bytes").read_bytes(), data)
+        self.assertEqual((self.root / "paste-bytes").read_bytes(), PNG)
         self.snip("toggle-pin", item_id)
         self.assertFalse(owned.exists())
         self.assertEqual(self.snip("snapshot")["items"], [])
@@ -418,7 +428,7 @@ exit 1''')
             )
             other_id = cursor.lastrowid
         self.snip("delete", item_id)
-        self.assertTrue(owned.samefile(source))
+        self.assertEqual(owned.read_bytes(), PNG)
         self.snip("delete", other_id)
         self.assertFalse(owned.exists())
         self.assertTrue(source.is_file())
@@ -432,39 +442,144 @@ exit 1''')
         self.assertEqual(error.strip(), "snip: Image file missing")
         self.snip("delete", item_id)
 
-    def test_image_link_falls_back_to_copy_only_for_exdev_or_eperm(self):
+    def test_non_image_inbox_save_is_rejected_without_writing(self):
+        self.write_image(b"not an image")
+        error = self.snip("save-inbox-new", "--ref", self.ref(), "Shots", success=False)
+        self.assertEqual(error.strip(), "snip: Not a supported image")
+        snapshot = self.snip("snapshot")
+        self.assertEqual(snapshot["items"], [])
+        self.assertEqual(snapshot["categories"], [])
+        self.assertEqual(list((Path(self.env["SNIP_DATA_DIR"]) / "images").glob("*")), [])
+
+    def test_resaving_replaces_existing_target_and_updates_path_and_mime(self):
         source = self.write_image()
         ref = self.ref()
-        for error in (errno.EXDEV, errno.EPERM, errno.EACCES):
-            with self.subTest(error=error):
-                code = '''
-import os, runpy, sys
-from unittest.mock import patch
-error, *sys.argv = sys.argv[1:]
-with patch.object(os, 'link', side_effect=OSError(int(error), os.strerror(int(error)))):
-    runpy.run_path(sys.argv[0], run_name='__main__')
-'''
-                result = subprocess.run([sys.executable, "-c", code, str(error), SNIP, "pin-inbox", "--ref", ref],
-                                        cwd=self.root, env=self.env, capture_output=True, text=True)
-                if error == errno.EACCES:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertEqual(self.snip("snapshot")["items"], [])
-                    continue
-                self.assertEqual(result.returncode, 0, result.stderr)
-                item = self.snip("snapshot")["items"][0]
-                owned = Path(item["path"])
-                self.assertFalse(owned.samefile(source))
-                self.assertEqual(owned.read_bytes(), source.read_bytes())
-                self.snip("delete", item["id"])
+        directory = Path(self.env["SNIP_DATA_DIR"]) / "images"
+        directory.mkdir()
+        target = directory / f"{ref}.png"
+        target.write_bytes(b"invalid old contents")
+        with target.open("rb") as old_target:
+            item_id = self.snip("pin-inbox", "--ref", ref)["id"]
+            self.assertEqual(target.read_bytes(), PNG)
+            self.assertEqual(old_target.read(), b"invalid old contents")
+        source.write_bytes(OTHER_PNG)
+        self.assertEqual(self.snip("pin-inbox", "--ref", ref)["id"], item_id)
+        self.assertEqual(target.read_bytes(), OTHER_PNG)
+
+        source.write_bytes(GIF)
+        self.assertEqual(self.snip("pin-inbox", "--ref", ref)["id"], item_id)
+        (item,) = self.snip("export")["items"]
+        self.assertEqual(item["mime"], "image/gif")
+        self.assertEqual(Path(item["path"]), directory / f"{ref}.gif")
+        self.assertEqual(Path(item["path"]).read_bytes(), GIF)
+
+    def test_legacy_managed_hard_link_uses_sniffed_mime(self):
+        self.paste_stub()
+        source = self.write_image()
+        item_id = self.snip("pin-inbox", "--ref", self.ref())["id"]
+        owned = Path(self.snip("snapshot")["items"][0]["path"])
+        legacy = owned.with_suffix(".jpg")
+        legacy.hardlink_to(source)
+        owned.unlink()
+        with closing(sqlite3.connect(Path(self.env["SNIP_DATA_DIR"]) / "snip.db")) as db, db:
+            db.execute("UPDATE items SET path = ?, mime = 'image/jpeg' WHERE id = ?", (str(legacy), item_id))
+        (item,) = self.snip("snapshot")["items"]
+        self.assertFalse(item["imageMissing"])
+        self.assertEqual(item["subtitle"], "PNG · 1×1 · 0 KB")
+        self.snip("paste", "--id", item_id)
+        argv, _ = json.loads((self.root / "paste-args.json").read_text())
+        self.assertEqual(argv, ["image/png", str(legacy)])
+        self.assertEqual((self.root / "paste-bytes").read_bytes(), PNG)
+
+    def test_unmanaged_or_unsupported_saved_image_can_be_deleted_but_not_pasted(self):
+        self.paste_stub()
+        outside = self.root / "outside.png"
+        outside.write_bytes(PNG)
+        self.write_image()
+        data_dir = Path(self.env["SNIP_DATA_DIR"])
+        directory = data_dir / "images"
+        link = directory / "link.png"
+        not_an_image = directory / "text.png"
+        not_a_file = directory / "folder.png"
+        managed_image = runpy.run_path(str(SNIP))["managed_image"]
+        for path in (outside, link, not_an_image, not_a_file):
+            with self.subTest(path=path):
+                item_id = self.snip("pin-inbox", "--ref", self.ref())["id"]
+                owned = Path(self.snip("snapshot")["items"][0]["path"])
+                if path == link:
+                    link.symlink_to(outside)
+                elif path == not_an_image:
+                    not_an_image.write_bytes(b"not an image")
+                elif path == not_a_file:
+                    not_a_file.mkdir()
+                owned.unlink()
+                with closing(sqlite3.connect(data_dir / "snip.db")) as db, db:
+                    db.execute("UPDATE items SET path = ? WHERE id = ?", (str(path), item_id))
+                if path != not_an_image:
+                    with (patch.dict(managed_image.__globals__, DATA_DIR=data_dir),
+                          patch("builtins.open") as builtin_open, patch("os.open") as os_open):
+                        self.assertIsNone(managed_image(str(path)))
+                        builtin_open.assert_not_called()
+                        os_open.assert_not_called()
+                (item,) = self.snip("snapshot")["items"]
+                self.assertTrue(item["imageMissing"])
+                self.assertEqual(item["subtitle"], "PNG · file missing")
+                for flags in ((), ("--copy-only",)):
+                    error = self.snip("paste", "--id", item_id, *flags, success=False)
+                    self.assertEqual(error.strip(), "snip: Image file missing")
+                self.assertFalse((self.root / "paste-args.json").exists())
+                self.snip("delete", item_id)
+                self.assertEqual(self.snip("snapshot")["items"], [])
+                self.assertEqual(outside.read_bytes(), PNG)
+
+    def test_image_over_size_limit_is_rejected(self):
+        source = self.write_image()
+        with source.open("r+b") as image:
+            image.truncate(64 * 1024 * 1024 + 1)
+        error = self.snip("pin-inbox", "--ref", self.ref(), success=False)
+        self.assertEqual(error.strip(), "snip: Image exceeds the 64 MiB size limit")
+        self.assertEqual(self.snip("snapshot")["items"], [])
+        self.assertEqual(list((Path(self.env["SNIP_DATA_DIR"]) / "images").glob("*")), [])
+
+    def test_streaming_size_limit_keeps_existing_target_and_cleans_up(self):
+        store_image = runpy.run_path(str(SNIP))["store_image"]
+        data_dir = self.root / "data"
+        data_dir.mkdir()
+        with patch.dict(store_image.__globals__, DATA_DIR=data_dir, MAX_IMAGE_BYTES=len(PNG)):
+            source = io.BytesIO(PNG)
+            target, mime = store_image(source, "a" * 64)
+            self.assertFalse(source.closed)
+            self.assertEqual(mime, "image/png")
+            self.assertEqual(Path(target).read_bytes(), PNG)
+            with self.assertRaisesRegex(ValueError, "Image exceeds the 64 MiB size limit"):
+                store_image(io.BytesIO(OTHER_PNG + b"!"), "a" * 64)
+            self.assertEqual(Path(target).read_bytes(), PNG)
+            self.assertEqual(list((data_dir / "images").iterdir()), [Path(target)])
+
+    def test_sniff_image_supported_signatures(self):
+        sniff_image = runpy.run_path(str(SNIP))["sniff_image"]
+        for header, mime, suffix in (
+            (PNG, "image/png", ".png"), (b"\xff\xd8\xff", "image/jpeg", ".jpg"),
+            (b"GIF87a", "image/gif", ".gif"), (b"GIF89a", "image/gif", ".gif"),
+            (b"RIFF\x04\0\0\0WEBP", "image/webp", ".webp"), (b"BM", "image/bmp", ".bmp"),
+            (b"II*\0", "image/tiff", ".tiff"), (b"MM\0*", "image/tiff", ".tiff"),
+        ):
+            with self.subTest(header=header):
+                self.assertEqual(sniff_image(header), (mime, suffix))
+        for header in (b"", b"RIFF\x04\0\0\0WAVE", b"\x89PNG", b"GIF88a", b"II+\0"):
+            self.assertIsNone(sniff_image(header))
 
     def test_baseline_database_migrates_in_place_and_preserves_rows(self):
         source = self.write_image()
         data_dir = Path(self.env["SNIP_DATA_DIR"])
         data_dir.mkdir()
         missing = str(self.root / "missing.png")
+        invalid = self.root / "invalid.png"
+        invalid.write_bytes(b"not an image")
         original = [(10, "text", "Snippet", "example", "", "text/plain", "fixture-text", 1),
-                    (11, "image", "Screenshot", "", str(source), "image/png", hashlib.sha256(f"image\0{source}".encode()).hexdigest(), 0),
-                    (12, "image", "Missing", "", missing, "image/png", hashlib.sha256(f"image\0{missing}".encode()).hexdigest(), 1)]
+                    (11, "image", "Screenshot", "", str(source), "image/jpeg", hashlib.sha256(f"image\0{source}".encode()).hexdigest(), 0),
+                    (12, "image", "Missing", "", missing, "image/png", hashlib.sha256(f"image\0{missing}".encode()).hexdigest(), 1),
+                    (13, "image", "Invalid", "", str(invalid), "image/png", hashlib.sha256(f"image\0{invalid}".encode()).hexdigest(), 0)]
         with closing(sqlite3.connect(data_dir / "snip.db")) as db:
             db.executescript((REPO / "tests/baseline-schema.sql").read_text())
             with db:
@@ -477,11 +592,15 @@ with patch.object(os, 'link', side_effect=OSError(int(error), os.strerror(int(er
             self.assertEqual(len(snapshot["items"]), len(original))
             rows = db.execute("SELECT id, kind, title, body, path, mime, content_hash, pinned FROM items ORDER BY id").fetchall()
             self.assertEqual(rows[0], original[0])
-            self.assertEqual(rows[2], original[2])
+            self.assertEqual(rows[2:], original[2:])
             owned = Path(rows[1][4])
             self.assertTrue(owned.is_relative_to(data_dir / "images"))
-            self.assertTrue(owned.samefile(source))
-            self.assertEqual(rows[1], (*original[1][:4], str(owned), *original[1][5:]))
+            self.assertEqual(owned.read_bytes(), PNG)
+            self.assertEqual(owned.stat().st_nlink, 1)
+            self.assertEqual(rows[1], (*original[1][:4], str(owned), "image/png", *original[1][6:]))
+            self.assertEqual(list(owned.parent.iterdir()), [owned])
+            missing_paths = {item["path"] for item in snapshot["items"] if item.get("imageMissing")}
+            self.assertEqual(missing_paths, {missing, str(invalid)})
             self.assertEqual(dict(db.execute("SELECT key, value FROM metadata")),
                              {"legacy_migrated": "2026-01-01", "schema_version": "3"})
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
@@ -778,12 +897,13 @@ exit 1''')
         self.snip("create-category", "Empty")
         with closing(sqlite3.connect(Path(self.env["SNIP_DATA_DIR"]) / "snip.db")) as db, db:
             db.execute("UPDATE items SET updated_at = '2026-01-01 00:00:00' WHERE pinned = 1")
-        source = self.write_image()
+        self.write_image()
         image = self.snip("save-inbox-new", "--ref", self.ref(), "Screenshots")
         exported = self.snip("export", "--format", "json")
         self.assertEqual((exported["format"], exported["version"]), ("snip", 1))
         image_record = next(item for item in exported["items"] if item["id"] == image["id"])
-        self.assertTrue(Path(image_record["path"]).samefile(source))
+        self.assertEqual(Path(image_record["path"]).read_bytes(), PNG)
+        self.assertEqual(Path(image_record["path"]).stat().st_nlink, 1)
         self.assertEqual((image_record["mime"], image_record["body"]), ("image/png", ""))
         skip = self.run_snip("export", "--skip-images")
         self.assertEqual(skip.returncode, 0, skip.stderr)
@@ -795,6 +915,9 @@ exit 1''')
         self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
         self.assertEqual(json.loads(output.read_text()), exported)
         self.assertEqual(self.snip("import", output), {"imported": 0, "skipped": 4})
+        stale_mime = json.loads(output.read_text())
+        next(item for item in stale_mime["items"] if item["kind"] == "image")["mime"] = "image/jpeg"
+        output.write_text(json.dumps(stale_mime))
         self.env["SNIP_DATA_DIR"] = str(self.root / "restored")
         self.assertEqual(self.snip("import", output), {"imported": 4, "skipped": 0})
         self.assertEqual(self.snip("import", output), {"imported": 0, "skipped": 4})
@@ -808,7 +931,11 @@ exit 1''')
             for row in (item, expected):
                 row.pop("id")
             if item["kind"] == "image":
-                self.assertTrue(Path(item.pop("path")).samefile(expected.pop("path")))
+                copy = Path(item.pop("path"))
+                original = Path(expected.pop("path"))
+                self.assertEqual(copy.parent, Path(self.env["SNIP_DATA_DIR"]) / "images")
+                self.assertEqual(copy.read_bytes(), original.read_bytes())
+                self.assertEqual(copy.stat().st_nlink, 1)
             self.assertEqual(item, expected)
         self.assertFalse(from_backup)
 
