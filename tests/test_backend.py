@@ -485,14 +485,40 @@ exit 1''')
         self.assertEqual(Path(path), directory / f"{ref}.gif")
         self.assertEqual(Path(path).read_bytes(), GIF)
 
-    def test_legacy_managed_hard_link_uses_sniffed_mime(self):
+    def test_legacy_managed_hard_link_is_rejected_until_saved_again(self):
         self.paste_stub()
         source = self.write_image()
+        ref = self.ref()
+        item_id = self.snip("pin-inbox", "--ref", ref)["id"]
+        owned = Path(self.snip("snapshot")["items"][0]["path"])
+        owned.unlink()
+        owned.hardlink_to(source)
+        (item,) = self.snip("snapshot")["items"]
+        self.assertTrue(item["imageMissing"])
+        self.assertEqual(item["subtitle"], "PNG · file missing")
+        for flags in ((), ("--copy-only",)):
+            error = self.snip("paste", "--id", item_id, *flags, success=False)
+            self.assertIn("Image file missing", error)
+        self.assertFalse((self.root / "paste-args.json").exists())
+        export = self.root / "export" / "library.json"
+        export.parent.mkdir()
+        result = self.run_snip("export", "--output", export)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(export.read_text())["items"], [])
+        self.assertFalse(export.with_suffix(".images").exists())
+        # Saving it again from the Inbox replaces the link with a private copy.
+        self.assertEqual(self.snip("pin-inbox", "--ref", ref)["id"], item_id)
+        self.assertEqual(owned.stat().st_nlink, 1)
+        self.assertEqual(source.stat().st_nlink, 1)
+        self.assertFalse(self.snip("snapshot")["items"][0]["imageMissing"])
+
+    def test_legacy_managed_copy_uses_sniffed_mime(self):
+        self.paste_stub()
+        self.write_image()
         item_id = self.snip("pin-inbox", "--ref", self.ref())["id"]
         owned = Path(self.snip("snapshot")["items"][0]["path"])
         legacy = owned.with_suffix(".jpg")
-        legacy.hardlink_to(source)
-        owned.unlink()
+        owned.rename(legacy)
         with closing(sqlite3.connect(Path(self.env["SNIP_DATA_DIR"]) / "snip.db")) as db, db:
             db.execute("UPDATE items SET path = ?, mime = 'image/jpeg' WHERE id = ?", (str(legacy), item_id))
         (item,) = self.snip("snapshot")["items"]

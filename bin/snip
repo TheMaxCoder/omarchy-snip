@@ -454,7 +454,8 @@ def open_managed_image(path: str, opened: ExitStack) -> tuple[ManagedImage, Bina
         fd = os.open(candidate, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         image = opened.enter_context(open(fd, "rb"))
         info = os.fstat(image.fileno())
-        if not stat.S_ISREG(info.st_mode):
+        # Before 1.2.0 images could be hard links to the clipboard's file, which can change after saving.
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return None
         header = image.read(24)
     except OSError:
