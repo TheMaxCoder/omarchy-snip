@@ -5,13 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-07
+
+### Security
+
+- Images saved before 1.2.0 could be hard links to a file in the clipboard history, so a later change to that file changed the saved snippet too. 1.2.0 still previewed, pasted and exported those images, and its notes wrongly said saved images were never hard links. Snip now treats a saved image that is still linked to another file as missing: it isn't previewed, pasted or exported. To keep one, save it again from the Inbox while it's still there, which stores a private copy; otherwise delete it.
+
 ## [1.2.0] - 2026-12-06
 
 ### Security
 
 - `snip import` only takes images from the export's own `<name>.images/` folder. Records that point anywhere else (absolute paths, `..`, symlinks, hard links, special files) are skipped and listed on stderr, so an import file can no longer pull unrelated local files into your library.
 - Snip checks each image's file header before saving, importing, previewing, or pasting it, and takes its type from the file rather than from the label it came with. Files that aren't PNG, JPEG, GIF, WebP, BMP, or TIFF, or are over 64 MiB, are refused.
-- Saved images are private copies inside Snip's data folder, never hard links to the original file. Saved items whose file is outside that folder show as missing and can't be pasted.
+- Saved images are private copies inside Snip's data folder, never hard links to the original file. (This held only for images saved with 1.2.0 or later; see 1.2.1.) Saved items whose file is outside that folder show as missing and can't be pasted.
 
 ### Changed
 
